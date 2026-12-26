@@ -137,7 +137,11 @@ test("backoff doubles after each failure: 100, 200, 400 (jitter pinned to max)",
   assert.ok(near(g[2]!, 400), `third gap was ${g[2]}ms, expected ~400`);
 });
 
-test("jitter scales the whole schedule proportionally (random = 0.5)", async () => {
+test("decorrelated chain with pinned draws: random = 0.5 -> [100, 200, 350]", async () => {
+  // chain math (base=100, max=5000):
+  //  n0: prev=100 -> between(100,300)@.5 = 200 -> capped by ladder 100
+  //  n1: prev=100 -> 200 -> cap 200 -> 200
+  //  n2: prev=200 -> between(100,600)@.5 = 350 -> cap 400 -> 350
   const s = spy<string>([err("a", 500), err("b", 500), err("c", 500), "ok"]);
 
   await withRetry(s.operation, {
@@ -146,24 +150,43 @@ test("jitter scales the whole schedule proportionally (random = 0.5)", async () 
   });
 
   const g = s.gaps();
-  assert.ok(near(g[0]!, 50), `expected ~50, got ${g[0]}`);
-  assert.ok(near(g[1]!, 100), `expected ~100, got ${g[1]}`);
-  assert.ok(near(g[2]!, 200), `expected ~200, got ${g[2]}`);
+  assert.ok(near(g[0]!, 100), `expected ~100, got ${g[0]}`);
+  assert.ok(near(g[1]!, 200), `expected ~200, got ${g[1]}`);
+  assert.ok(near(g[2]!, 350), `expected ~350, got ${g[2]}`);
 });
 
-test("random = 0 means no delay at all (jitter floor)", async () => {
+test("random = 0 still waits at least baseDelay (decorrelated floor)", async () => {
+  // unlike full jitter, a draw of 0 can NEVER produce a ~0ms wait
   const s = spy<string>([err("a", 500), err("b", 500), "ok"]);
-  const started = Date.now();
 
   await withRetry(s.operation, {
     attempts: 3, baseDelay: 500, maxDelay: 5000,
     random: () => 0,
   });
 
-  assert.ok(Date.now() - started < 50, "jitter floor should skip waiting entirely");
+  const g = s.gaps();
+  for (const gap of g) {
+    assert.ok(gap >= 400, `floor violated: waited only ${gap}ms, expected >= ~500`);
+  }
 });
 
-test("REAL jitter: every delay stays within [0, min(maxDelay, base * 2^n)]", async () => {
+test("chain, not ladder: low draws keep delays LOW even as 2^n grows", async () => {
+  // random = 0 pins every draw to base=100 -> gaps stay ~100, ~100
+  // a pure exponential schedule would have grown to 100, 200 — this
+  // proves the range comes from the client's own previous delay.
+  const s = spy<string>([err("a", 500), err("b", 500), err("c", 500), "ok"]);
+
+  await withRetry(s.operation, {
+    attempts: 4, baseDelay: 100, maxDelay: 5000,
+    random: () => 0,
+  });
+
+  const g = s.gaps();
+  assert.ok(near(g[1]!, 100), `chain floor expected ~100, got ${g[1]}`);
+  assert.ok(g[1]! < 160, `delay followed the ladder instead of the chain: ${g[1]}`);
+});
+
+test("REAL jitter: every delay stays within [base, min(maxDelay, base * 2^n)]", async () => {
   // no RNG injected -> exercises actual Math.random; assert bounds, not points
   for (let run = 0; run < 8; run++) {
     const s = spy<string>([err("a", 500), err("b", 500), err("c", 500), "ok"]);
@@ -172,7 +195,7 @@ test("REAL jitter: every delay stays within [0, min(maxDelay, base * 2^n)]", asy
     assert.equal(g.length, 3);
     g.forEach((gap, n) => {
       const nominal = 25 * 2 ** n;
-      assert.ok(gap >= 0, `gap ${n} was negative: ${gap}`);
+      assert.ok(gap >= 20, `gap ${n}=${gap} below the baseDelay floor`);
       assert.ok(gap <= nominal + 25, `gap ${n}=${gap} exceeded nominal ceiling ${nominal}`);
     });
   }

@@ -10,7 +10,10 @@ Stop after the maximum number of attempts.
 
 Preserve the original error if all retries fail.
 
-//need to introduce jitter
+//jitter: DECORRELATED (AWS-style hybrid) — each wait is drawn from
+//  [base, prevDelay*3] (the client's OWN previous delay), then capped
+//  by the classic exponential ladder min(maxDelay, base*2^n).
+//  -> no shared schedule between clients, and a hard floor of baseDelay.
 */
 //need maxDelay, baseDelay, attempts
 export interface Options{
@@ -35,6 +38,9 @@ export async function withRetry<T>(operation : () => Promise<T>, options : Optio
       return status >= 500;                            // only 5xx is retryable
     });
     let lastError: unknown;
+    // seed of the decorrelated chain: every delay depends on the PREVIOUS
+    // delay this call drew, not on a schedule shared by all clients
+    let prevDelay = options.baseDelay;
     for (let times = 0; times < options.attempts; times++){
       try {
         return await operation();
@@ -44,8 +50,16 @@ export async function withRetry<T>(operation : () => Promise<T>, options : Optio
         if (!isRetryable(err)) throw err;
         const isLastAttempt: boolean = times === options.attempts - 1;
         if (isLastAttempt) break; // no need to sleep after last attempt is done already  
-        const currDelay = options.baseDelay * 2 ** times;
-        const optimalDelay = random() * (Math.min(options.maxDelay, currDelay));
+        // ceiling: still the classic exponential ladder, clamped by maxDelay
+        const cap = Math.min(options.maxDelay, options.baseDelay * 2 ** times);
+        // floor of the draw is baseDelay -> no ~0ms hammering (unlike full jitter)
+        const upper = Math.max(options.baseDelay, prevDelay * 3);
+        const optimalDelay = Math.min(
+          cap,
+          options.baseDelay + random() * (upper - options.baseDelay),
+        );
+        console.log(`attempt: ${times + 1} and range ${[upper, optimalDelay]}`);
+        prevDelay = optimalDelay; // chain: this draw defines the NEXT range
         await sleep(optimalDelay);
       }
     }
